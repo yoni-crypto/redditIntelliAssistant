@@ -1,18 +1,18 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from sqlalchemy import func, desc
+from sqlalchemy import func, desc, cast, Date, Integer
 from app.db import get_db
 from app.models import GenerationLog, PerformanceMetrics, ThreadCache
-from app.schemas import DashboardStatsResponse
+from app.routes.auth import get_current_user_id
 from datetime import datetime, timedelta
 from typing import List
 
 router = APIRouter(prefix="/api/dashboard", tags=["Dashboard"])
 
 
-@router.get("/stats", response_model=DashboardStatsResponse)
+@router.get("/stats")
 def get_dashboard_stats(
-    user_id: int = Query(...),
+    user_id: int = Depends(get_current_user_id),
     period: str = Query("month", regex="^(week|month|year)$"),
     db: Session = Depends(get_db)
 ):
@@ -54,17 +54,17 @@ def get_dashboard_stats(
         GenerationLog.created_at >= start_date
     ).scalar() or 0
     
-    return DashboardStatsResponse(
-        total_suggestions=total_suggestions or 0,
-        suggestions_used=suggestions_used or 0,
-        avg_rating=float(avg_rating) if avg_rating else None,
-        total_karma=total_karma
-    )
+    return {
+        "total_suggestions": total_suggestions or 0,
+        "suggestions_used": suggestions_used or 0,
+        "avg_rating": float(avg_rating) if avg_rating else None,
+        "total_karma": total_karma
+    }
 
 
 @router.get("/karma-history")
 def get_karma_history(
-    user_id: int = Query(...),
+    user_id: int = Depends(get_current_user_id),
     period: str = Query("month", regex="^(week|month|year)$"),
     db: Session = Depends(get_db)
 ):
@@ -100,7 +100,7 @@ def get_karma_history(
 
 @router.get("/top-posts")
 def get_top_posts(
-    user_id: int = Query(...),
+    user_id: int = Depends(get_current_user_id),
     limit: int = Query(10),
     db: Session = Depends(get_db)
 ):
@@ -136,14 +136,14 @@ def get_top_posts(
 
 @router.get("/strategy-performance")
 def get_strategy_performance(
-    user_id: int = Query(...),
+    user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db)
 ):
     """Get success rate by strategy"""
     strategies = db.query(
         GenerationLog.strategy,
         func.count(GenerationLog.id).label('total'),
-        func.sum(func.cast(GenerationLog.was_used, db.Integer)).label('used'),
+        func.sum(func.cast(GenerationLog.was_used, Integer)).label('used'),
         func.avg(GenerationLog.user_rating).label('avg_rating')
     ).filter(
         GenerationLog.user_id == user_id
@@ -163,9 +163,49 @@ def get_strategy_performance(
     ]
 
 
+@router.get("/suggestions-timeline")
+def get_suggestions_timeline(
+    user_id: int = Depends(get_current_user_id),
+    period: str = Query("month", regex="^(week|month|year)$"),
+    db: Session = Depends(get_db)
+):
+    """Get suggestions generated over time for charts"""
+    now = datetime.utcnow()
+    if period == "week":
+        start_date = now - timedelta(days=7)
+    elif period == "month":
+        start_date = now - timedelta(days=30)
+    else:
+        start_date = now - timedelta(days=365)
+    
+    # Group by date and strategy
+    timeline = db.query(
+        cast(GenerationLog.created_at, Date).label('date'),
+        GenerationLog.strategy,
+        func.count(GenerationLog.id).label('count')
+    ).filter(
+        GenerationLog.user_id == user_id,
+        GenerationLog.created_at >= start_date
+    ).group_by(
+        cast(GenerationLog.created_at, Date),
+        GenerationLog.strategy
+    ).order_by(
+        cast(GenerationLog.created_at, Date)
+    ).all()
+    
+    return [
+        {
+            "date": row.date.isoformat(),
+            "strategy": row.strategy,
+            "count": row.count
+        }
+        for row in timeline
+    ]
+
+
 @router.get("/recent-activity")
 def get_recent_activity(
-    user_id: int = Query(...),
+    user_id: int = Depends(get_current_user_id),
     limit: int = Query(20),
     db: Session = Depends(get_db)
 ):

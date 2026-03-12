@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy.orm import Session
 from app.db import get_db
 from app.models import User, RedditAccount
@@ -8,6 +8,27 @@ import secrets
 from datetime import datetime, timedelta
 
 router = APIRouter(prefix="/auth/reddit", tags=["Authentication"])
+
+# Simple session dependency to get current user from cookie
+def get_current_user_id(request: Request, db: Session = Depends(get_db)) -> int:
+    """Get current user ID from session cookie, or use test user for development"""
+    user_id = request.cookies.get("user_id")
+    
+    if user_id:
+        # Verify user exists
+        user = db.query(User).filter(User.id == int(user_id)).first()
+        if user:
+            return int(user_id)
+    
+    # For development/testing without Reddit OAuth - use or create test user
+    test_user = db.query(User).filter(User.username == "test_user").first()
+    if not test_user:
+        test_user = User(username="test_user")
+        db.add(test_user)
+        db.commit()
+        db.refresh(test_user)
+    
+    return test_user.id
 
 
 @router.get("/login")
@@ -25,6 +46,7 @@ def reddit_login():
 
 @router.get("/callback")
 def reddit_callback(
+    response: Response,
     code: str = Query(...),
     state: str = Query(...),
     db: Session = Depends(get_db)
@@ -65,6 +87,16 @@ def reddit_callback(
         
         db.commit()
         
+        # Set session cookie
+        response.set_cookie(
+            key="user_id",
+            value=str(user.id),
+            httponly=True,
+            secure=False,  # Set to True in production with HTTPS
+            samesite="lax",
+            max_age=365 * 24 * 60 * 60  # 1 year
+        )
+        
         return {
             "message": "Authentication successful",
             "user_id": user.id,
@@ -77,7 +109,10 @@ def reddit_callback(
 
 
 @router.get("/me")
-def get_current_user(user_id: int = Query(...), db: Session = Depends(get_db)):
+def get_current_user(
+    user_id: int = Depends(get_current_user_id),
+    db: Session = Depends(get_db)
+):
     """Get current authenticated user info"""
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
@@ -96,7 +131,11 @@ def get_current_user(user_id: int = Query(...), db: Session = Depends(get_db)):
 
 
 @router.post("/logout")
-def logout(user_id: int, db: Session = Depends(get_db)):
+def logout(
+    response: Response,
+    user_id: int = Depends(get_current_user_id),
+    db: Session = Depends(get_db)
+):
     """Logout user (clear tokens)"""
     reddit_account = db.query(RedditAccount).filter(
         RedditAccount.user_id == user_id
@@ -106,5 +145,8 @@ def logout(user_id: int, db: Session = Depends(get_db)):
         reddit_account.oauth_token = None
         reddit_account.refresh_token = None
         db.commit()
+    
+    # Clear session cookie
+    response.delete_cookie(key="user_id")
     
     return {"message": "Logged out successfully"}

@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 from app.db import get_db
 from app.models import ThreadCache, GenerationLog, PerformanceMetrics
@@ -8,9 +8,12 @@ from app.schemas import (
     ReplyGenerateResponse,
     ReplySuggestion,
     ReplyUpdateRequest,
-    ReplyMarkUsedRequest
+    ReplyMarkUsedRequest,
+    ReplyRefineRequest,
+    ReplyRefineResponse
 )
-from typing import List
+from app.routes.auth import get_current_user_id
+from typing import List, Optional
 
 router = APIRouter(prefix="/api/replies", tags=["Replies"])
 
@@ -18,7 +21,7 @@ router = APIRouter(prefix="/api/replies", tags=["Replies"])
 @router.post("/generate", response_model=ReplyGenerateResponse)
 def generate_replies(
     request: ReplyGenerateRequest,
-    user_id: int = Query(...),
+    user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db)
 ):
     """Generate reply suggestions using AI"""
@@ -28,8 +31,13 @@ def generate_replies(
         raise HTTPException(status_code=404, detail="Thread not found")
     
     try:
-        # Fetch comments
-        comments = reddit_adapter.fetch_comments(thread.thread_id, limit=50)
+        # Try to fetch comments from Reddit (requires OAuth)
+        comments = []
+        try:
+            comments = reddit_adapter.fetch_comments(thread.thread_id, limit=50)
+        except Exception:
+            # No Reddit OAuth - continue without comments
+            pass
         
         # Analyze context
         submission_dict = {
@@ -76,39 +84,51 @@ def generate_replies(
 
 @router.get("/history")
 def get_reply_history(
-    thread_id: int = Query(...),
-    user_id: int = Query(...),
-    limit: int = Query(10),
+    user_id: int = Depends(get_current_user_id),
+    thread_id: Optional[int] = Query(None),
+    limit: int = Query(100),
     db: Session = Depends(get_db)
 ):
-    """Get past generated suggestions for a thread"""
-    logs = db.query(GenerationLog).filter(
-        GenerationLog.thread_id == thread_id,
-        GenerationLog.user_id == user_id
-    ).order_by(GenerationLog.created_at.desc()).limit(limit).all()
+    """Get past generated suggestions for a thread or all suggestions for user"""
+    query = db.query(GenerationLog).filter(GenerationLog.user_id == user_id)
     
-    return [
-        {
+    if thread_id:
+        query = query.filter(GenerationLog.thread_id == thread_id)
+    
+    logs = query.order_by(GenerationLog.created_at.desc()).limit(limit).all()
+    
+    results = []
+    for log in logs:
+        thread = db.query(ThreadCache).filter(ThreadCache.id == log.thread_id).first()
+        results.append({
             "id": log.id,
             "strategy": log.strategy,
             "generated_text": log.generated_text,
             "edited_text": log.edited_text,
             "was_used": log.was_used,
             "user_rating": log.user_rating,
-            "created_at": log.created_at
-        }
-        for log in logs
-    ]
+            "created_at": log.created_at,
+            "thread_id": log.thread_id,
+            "reddit_post_id": thread.thread_id if thread else None,
+            "subreddit": thread.subreddit.subreddit_name if thread and thread.subreddit else None
+        })
+    
+    return results
 
 
 @router.patch("/{reply_id}")
 def update_reply(
     reply_id: int,
     request: ReplyUpdateRequest,
+    user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db)
 ):
     """Update reply with edits or rating"""
-    log = db.query(GenerationLog).filter(GenerationLog.id == reply_id).first()
+    log = db.query(GenerationLog).filter(
+        GenerationLog.id == reply_id,
+        GenerationLog.user_id == user_id
+    ).first()
+    
     if not log:
         raise HTTPException(status_code=404, detail="Reply not found")
     
@@ -129,10 +149,15 @@ def update_reply(
 def mark_reply_used(
     reply_id: int,
     request: ReplyMarkUsedRequest,
+    user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db)
 ):
     """Mark reply as used and link to Reddit comment"""
-    log = db.query(GenerationLog).filter(GenerationLog.id == reply_id).first()
+    log = db.query(GenerationLog).filter(
+        GenerationLog.id == reply_id,
+        GenerationLog.user_id == user_id
+    ).first()
+    
     if not log:
         raise HTTPException(status_code=404, detail="Reply not found")
     
@@ -153,9 +178,17 @@ def mark_reply_used(
 
 
 @router.get("/{reply_id}/performance")
-def get_reply_performance(reply_id: int, db: Session = Depends(get_db)):
+def get_reply_performance(
+    reply_id: int,
+    user_id: int = Depends(get_current_user_id),
+    db: Session = Depends(get_db)
+):
     """Get performance metrics for a used reply"""
-    log = db.query(GenerationLog).filter(GenerationLog.id == reply_id).first()
+    log = db.query(GenerationLog).filter(
+        GenerationLog.id == reply_id,
+        GenerationLog.user_id == user_id
+    ).first()
+    
     if not log:
         raise HTTPException(status_code=404, detail="Reply not found")
     
@@ -174,3 +207,54 @@ def get_reply_performance(reply_id: int, db: Session = Depends(get_db)):
         "user_feedback": metrics.user_feedback,
         "updated_at": metrics.updated_at
     }
+
+
+@router.post("/refine", response_model=ReplyRefineResponse)
+def refine_reply(
+    request: ReplyRefineRequest,
+    user_id: int = Depends(get_current_user_id),
+    db: Session = Depends(get_db)
+):
+    """Refine a specific suggestion based on user feedback"""
+    # Get thread
+    thread = db.query(ThreadCache).filter(ThreadCache.id == request.thread_id).first()
+    if not thread:
+        raise HTTPException(status_code=404, detail="Thread not found")
+    
+    try:
+        # Try to fetch comments from Reddit (requires OAuth)
+        comments = []
+        try:
+            comments = reddit_adapter.fetch_comments(thread.thread_id, limit=50)
+        except Exception:
+            # No Reddit OAuth - continue without comments
+            pass
+        
+        # Analyze context
+        submission_dict = {
+            'title': thread.title,
+            'selftext': thread.content or '',
+            'score': thread.score,
+            'num_comments': thread.comment_count,
+            'upvote_ratio': thread.raw_json.get('upvote_ratio', 1.0) if thread.raw_json else 1.0,
+            'subreddit': thread.raw_json.get('subreddit', '') if thread.raw_json else ''
+        }
+        context = context_engine.analyze_thread(submission_dict, comments)
+        
+        # Refine the suggestion
+        refined = response_engine.refine_suggestion(
+            submission_dict,
+            context,
+            request.original_suggestion,
+            request.strategy,
+            request.refine_request
+        )
+        
+        return ReplyRefineResponse(
+            strategy=refined['strategy'],
+            text=refined['text'],
+            confidence=refined['confidence']
+        )
+        
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to refine suggestion: {str(e)}")

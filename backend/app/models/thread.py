@@ -1,5 +1,6 @@
 from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Text, JSON
 from sqlalchemy.sql import func
+from sqlalchemy.orm import relationship
 from app.db.base import Base
 
 
@@ -11,6 +12,9 @@ class SubredditCache(Base):
     last_fetched = Column(DateTime(timezone=True), nullable=True)
     subreddit_metadata = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+    
+    # Relationship
+    threads = relationship("ThreadCache", back_populates="subreddit")
 
 
 class ThreadCache(Base):
@@ -27,3 +31,6 @@ class ThreadCache(Base):
     created_at = Column(DateTime(timezone=True), nullable=True)
     fetched_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
     raw_json = Column(JSON, nullable=True)
+    
+    # Relationship
+    subreddit = relationship("SubredditCache", back_populates="threads")

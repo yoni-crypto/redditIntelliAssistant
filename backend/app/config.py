@@ -7,14 +7,20 @@ class Settings(BaseSettings):
     # Database
     database_url: str
     
-    # Reddit OAuth2
-    reddit_client_id: str
-    reddit_client_secret: str
-    reddit_redirect_uri: str
-    reddit_user_agent: str
+    # Reddit OAuth2 (optional - for when you get Reddit API access)
+    reddit_client_id: str = ""
+    reddit_client_secret: str = ""
+    reddit_redirect_uri: str = "http://localhost:8000/auth/reddit/callback"
+    reddit_user_agent: str = "RedditIntelliAssistant/1.0"
     
     # Google Gemini AI
     gemini_api_key: str
+    
+    # ScrapeCreators API (fallback Reddit API)
+    scrapecreators_api_key: str = "CI8j5ANWMSSZ99fhEO1v1Q1kmJx1"
+    
+    # Groq AI (primary AI provider)
+    groq_api_key: str
     
     # Backend
     secret_key: str
